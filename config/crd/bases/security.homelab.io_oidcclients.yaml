@@ -82,9 +82,10 @@ spec:
                         their own policy.
                       properties:
                         policy:
-                          description: Policy for these subjects
+                          description: |-
+                            Policy for these subjects. bypass is not offered: Authelia refuses it on
+                            a rule with a subject, and in an OIDC authorization policy.
                           enum:
-                          - bypass
                           - one_factor
                           - two_factor
                           - deny

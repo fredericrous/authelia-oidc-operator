@@ -95,8 +95,8 @@ type AuthorizationPolicyEntry struct {
 
 // AuthorizationPolicyRule is one rule of a custom authorization policy.
 type AuthorizationPolicyRule struct {
-	Policy  string `json:"policy"`
-	Subject any    `json:"subject,omitempty"`
+	Policy  string     `json:"policy"`
+	Subject [][]string `json:"subject,omitempty"`
 }
 
 // AssemblyResult contains the result of OIDC configuration assembly
@@ -267,6 +267,17 @@ func subjectValue(subjects []string) any {
 	}
 }
 
+// subjectsOR renders subjects in the canonical documented form of an OIDC
+// authorization policy rule: a list of lists, outer OR, inner AND, so each
+// subject is its own inner list.
+func subjectsOR(subjects []string) [][]string {
+	out := make([][]string, 0, len(subjects))
+	for _, s := range subjects {
+		out = append(out, []string{s})
+	}
+	return out
+}
+
 // buildAuthorizationPolicies renders a custom OIDC authorization policy for
 // every client whose accessControl carries per-subject rules. The client's
 // authorization_policy decides the sign-in factor, not access_control, so
@@ -278,12 +289,21 @@ func (a *Assembler) buildAuthorizationPolicies(clients []securityv1alpha1.OIDCCl
 		if ac == nil || len(ac.Rules) == 0 || oc.Spec.AuthorizationPolicy != "" {
 			continue
 		}
-		entry := AuthorizationPolicyEntry{DefaultPolicy: authorizationDefault(ac.Policy)}
+		// Without subjects the client-wide policy covers everyone; with them
+		// it covers only those subjects, and everyone else stays two_factor
+		// (what a client without rules gets).
+		entry := AuthorizationPolicyEntry{DefaultPolicy: "two_factor"}
+		if len(ac.Subjects) == 0 {
+			entry.DefaultPolicy = authorizationDefault(ac.Policy)
+		}
 		for _, r := range ac.Rules {
 			entry.Rules = append(entry.Rules, AuthorizationPolicyRule{
 				Policy:  r.Policy,
-				Subject: subjectValue(r.Subjects),
+				Subject: subjectsOR(r.Subjects),
 			})
+		}
+		if p := authorizationDefault(ac.Policy); len(ac.Subjects) > 0 && p != "two_factor" {
+			entry.Rules = append(entry.Rules, AuthorizationPolicyRule{Policy: p, Subject: subjectsOR(ac.Subjects)})
 		}
 		result[AuthorizationPolicyName(oc.Spec.ClientID)] = entry
 	}

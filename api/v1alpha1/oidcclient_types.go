@@ -147,8 +147,9 @@ type AccessControlSubjectRule struct {
 	// +kubebuilder:validation:MinItems=1
 	Subjects []string `json:"subjects"`
 
-	// Policy for these subjects
-	// +kubebuilder:validation:Enum=bypass;one_factor;two_factor;deny
+	// Policy for these subjects. bypass is not offered: Authelia refuses it on
+	// a rule with a subject, and in an OIDC authorization policy.
+	// +kubebuilder:validation:Enum=one_factor;two_factor;deny
 	Policy string `json:"policy"`
 }
 

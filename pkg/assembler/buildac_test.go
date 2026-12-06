@@ -1,10 +1,12 @@
 package assembler
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 
 	securityv1alpha1 "github.com/fredericrous/homelab/authelia-oidc-operator/api/v1alpha1"
 )
@@ -124,7 +126,7 @@ func TestBuildAuthorizationPolicies(t *testing.T) {
 		t.Fatalf("only the client with rules gets a policy, got %v", got)
 	}
 	p := got["forgejo_per_subject"]
-	if p.DefaultPolicy != "two_factor" || len(p.Rules) != 1 || p.Rules[0].Policy != "one_factor" || p.Rules[0].Subject != "user:bot" {
+	if p.DefaultPolicy != "two_factor" || len(p.Rules) != 1 || p.Rules[0].Policy != "one_factor" || !reflect.DeepEqual(p.Rules[0].Subject, [][]string{{"user:bot"}}) {
 		t.Errorf("unexpected policy %#v", p)
 	}
 	if g := a.clientAuthorizationPolicy(&oc.Spec); g != "forgejo_per_subject" {
@@ -148,5 +150,64 @@ func TestValidateAccessControlSubjects_Rules(t *testing.T) {
 	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{{Subjects: []string{"bot"}, Policy: "one_factor"}}
 	if err := a.ValidateAccessControlSubjects([]securityv1alpha1.OIDCClient{oc}); err == nil {
 		t.Error("a rule subject without a prefix must be refused")
+	}
+}
+
+func TestValidateAccessControlSubjects_RuleBypassRefused(t *testing.T) {
+	a := &Assembler{}
+	oc := clientWithAC("x", "x.test", "two_factor")
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{{Subjects: []string{"user:bot"}, Policy: "bypass"}}
+	if err := a.ValidateAccessControlSubjects([]securityv1alpha1.OIDCClient{oc}); err == nil {
+		t.Error("a bypass rule with subjects must be refused")
+	}
+}
+
+func TestAssemble_RendersPerSubjectPolicy(t *testing.T) {
+	a := &Assembler{}
+	oc := clientWithAC("forgejo", "git.test", "two_factor", "group:forgejo-user")
+	oc.Spec.ClientID = "forgejo"
+	oc.Spec.Public = true
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{
+		{Subjects: []string{"user:bot"}, Policy: "one_factor"},
+	}
+	res, err := a.Assemble(context.Background(), []securityv1alpha1.OIDCClient{oc}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		IdentityProviders struct {
+			OIDC struct {
+				Clients []struct {
+					AuthorizationPolicy string `json:"authorization_policy"`
+				} `json:"clients"`
+				Policies map[string]struct {
+					DefaultPolicy string `json:"default_policy"`
+					Rules         []struct {
+						Policy  string     `json:"policy"`
+						Subject [][]string `json:"subject"`
+					} `json:"rules"`
+				} `json:"authorization_policies"`
+			} `json:"oidc"`
+		} `json:"identity_providers"`
+		AccessControl struct {
+			Rules []struct {
+				Domain string `json:"domain"`
+				Policy string `json:"policy"`
+			} `json:"rules"`
+		} `json:"access_control"`
+	}
+	if err := yaml.Unmarshal([]byte(res.ConfigYAML), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	o := cfg.IdentityProviders.OIDC
+	if len(o.Clients) != 1 || o.Clients[0].AuthorizationPolicy != "forgejo_per_subject" {
+		t.Fatalf("client policy not pointed at the generated one: %s", res.ConfigYAML)
+	}
+	p := o.Policies["forgejo_per_subject"]
+	if p.DefaultPolicy != "two_factor" || len(p.Rules) != 1 || p.Rules[0].Policy != "one_factor" || !reflect.DeepEqual(p.Rules[0].Subject, [][]string{{"user:bot"}}) {
+		t.Errorf("rendered policy wrong: %s", res.ConfigYAML)
+	}
+	if len(cfg.AccessControl.Rules) != 2 || cfg.AccessControl.Rules[0].Policy != "one_factor" {
+		t.Errorf("access_control order wrong: %s", res.ConfigYAML)
 	}
 }
