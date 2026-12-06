@@ -129,6 +129,28 @@ type AccessControlSpec struct {
 	// +kubebuilder:validation:Enum=bypass;one_factor;two_factor;deny
 	// +kubebuilder:default="two_factor"
 	Policy string `json:"policy,omitempty"`
+
+	// Rules are per-subject policies, evaluated in order before the
+	// client-wide Subjects/Policy above, which stays the fallback.
+	// First match wins in Authelia, so list the narrowest rule first.
+	// The same rules become a custom OIDC authorization policy for the
+	// client, so they decide the sign-in factor too, unless
+	// authorizationPolicy is set explicitly.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	Rules []AccessControlSubjectRule `json:"rules,omitempty"`
+}
+
+// AccessControlSubjectRule gives a set of subjects their own policy.
+type AccessControlSubjectRule struct {
+	// Subjects the rule applies to (OR). Format: "group:groupname" or "user:username"
+	// +kubebuilder:validation:MinItems=1
+	Subjects []string `json:"subjects"`
+
+	// Policy for these subjects. bypass is not offered: Authelia refuses it on
+	// a rule with a subject, and in an OIDC authorization policy.
+	// +kubebuilder:validation:Enum=one_factor;two_factor;deny
+	Policy string `json:"policy"`
 }
 
 // SecretReference references a secret in a namespace

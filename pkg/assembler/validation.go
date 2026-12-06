@@ -138,7 +138,21 @@ func (a *Assembler) ValidateAccessControlSubjects(clients []securityv1alpha1.OID
 			continue
 		}
 
-		for _, subject := range client.Spec.AccessControl.Subjects {
+		for _, r := range client.Spec.AccessControl.Rules {
+			if len(r.Subjects) == 0 {
+				return fmt.Errorf("OIDCClient %s/%s: an access control rule needs at least one subject (without one it would cover everyone)",
+					client.Namespace, client.Name)
+			}
+			if r.Policy == "bypass" {
+				return fmt.Errorf("OIDCClient %s/%s: access control rule policy bypass is refused by Authelia for a rule with subjects",
+					client.Namespace, client.Name)
+			}
+		}
+		subjects := slices.Clone(client.Spec.AccessControl.Subjects)
+		for _, r := range client.Spec.AccessControl.Rules {
+			subjects = append(subjects, r.Subjects...)
+		}
+		for _, subject := range subjects {
 			if !strings.HasPrefix(subject, "group:") && !strings.HasPrefix(subject, "user:") {
 				return fmt.Errorf("OIDCClient %s/%s: invalid access control subject %q (must start with 'group:' or 'user:')",
 					client.Namespace, client.Name, subject)
