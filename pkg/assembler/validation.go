@@ -139,6 +139,10 @@ func (a *Assembler) ValidateAccessControlSubjects(clients []securityv1alpha1.OID
 		}
 
 		for _, r := range client.Spec.AccessControl.Rules {
+			if len(r.Subjects) == 0 {
+				return fmt.Errorf("OIDCClient %s/%s: an access control rule needs at least one subject (without one it would cover everyone)",
+					client.Namespace, client.Name)
+			}
 			if r.Policy == "bypass" {
 				return fmt.Errorf("OIDCClient %s/%s: access control rule policy bypass is refused by Authelia for a rule with subjects",
 					client.Namespace, client.Name)

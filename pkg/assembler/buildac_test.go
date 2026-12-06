@@ -211,3 +211,34 @@ func TestAssemble_RendersPerSubjectPolicy(t *testing.T) {
 		t.Errorf("access_control order wrong: %s", res.ConfigYAML)
 	}
 }
+
+func TestBuildAuthorizationPolicies_Defaults(t *testing.T) {
+	a := &Assembler{}
+	rule := securityv1alpha1.AccessControlSubjectRule{Subjects: []string{"user:bot"}, Policy: "one_factor"}
+	mk := func(policy string, subjects ...string) AuthorizationPolicyEntry {
+		oc := clientWithAC("c", "c.test", policy, subjects...)
+		oc.Spec.ClientID = "c"
+		oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{rule}
+		return a.buildAuthorizationPolicies([]securityv1alpha1.OIDCClient{oc})["c_per_subject"]
+	}
+	if p := mk("one_factor"); p.DefaultPolicy != "one_factor" || len(p.Rules) != 1 {
+		t.Errorf("no subjects: client policy is the default, got %#v", p)
+	}
+	p := mk("one_factor", "group:g")
+	want := AuthorizationPolicyRule{Policy: "one_factor", Subject: [][]string{{"group:g"}}}
+	if p.DefaultPolicy != "two_factor" || len(p.Rules) != 2 || !reflect.DeepEqual(p.Rules[1], want) {
+		t.Errorf("subjects + one_factor: want two_factor default and a fallback rule, got %#v", p)
+	}
+	if p := mk("deny", "group:g"); p.DefaultPolicy != "two_factor" || len(p.Rules) != 2 || p.Rules[1].Policy != "deny" {
+		t.Errorf("subjects + deny, got %#v", p)
+	}
+}
+
+func TestValidateAccessControlSubjects_EmptyRuleRefused(t *testing.T) {
+	a := &Assembler{}
+	oc := clientWithAC("x", "x.test", "two_factor")
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{{Policy: "one_factor"}}
+	if err := a.ValidateAccessControlSubjects([]securityv1alpha1.OIDCClient{oc}); err == nil {
+		t.Error("a rule with no subjects must be refused")
+	}
+}
