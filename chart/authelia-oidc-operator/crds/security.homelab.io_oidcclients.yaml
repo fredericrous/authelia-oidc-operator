@@ -69,6 +69,39 @@ spec:
                     - two_factor
                     - deny
                     type: string
+                  rules:
+                    description: |-
+                      Rules are per-subject policies, evaluated in order before the
+                      client-wide Subjects/Policy above, which stays the fallback.
+                      First match wins in Authelia, so list the narrowest rule first.
+                      The same rules become a custom OIDC authorization policy for the
+                      client, so they decide the sign-in factor too, unless
+                      authorizationPolicy is set explicitly.
+                    items:
+                      description: AccessControlSubjectRule gives a set of subjects
+                        their own policy.
+                      properties:
+                        policy:
+                          description: Policy for these subjects
+                          enum:
+                          - bypass
+                          - one_factor
+                          - two_factor
+                          - deny
+                          type: string
+                        subjects:
+                          description: 'Subjects the rule applies to (OR). Format:
+                            "group:groupname" or "user:username"'
+                          items:
+                            type: string
+                          minItems: 1
+                          type: array
+                      required:
+                      - policy
+                      - subjects
+                      type: object
+                    maxItems: 32
+                    type: array
                   subjects:
                     description: |-
                       Subjects allowed to access this domain

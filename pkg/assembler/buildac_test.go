@@ -94,3 +94,59 @@ func rulesDomains(rules []AccessControlRule) []string {
 	}
 	return out
 }
+
+func TestBuildAccessControlRules_PerSubjectRules(t *testing.T) {
+	a := &Assembler{}
+	oc := clientWithAC("forgejo", "git.test", "two_factor", "group:forgejo-user", "group:lldap_admin")
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{
+		{Subjects: []string{"user:bot"}, Policy: "one_factor"},
+	}
+	got := a.buildAccessControlRules([]securityv1alpha1.OIDCClient{oc})
+	want := []AccessControlRule{
+		{Domain: "git.test", Policy: "one_factor", Subject: "user:bot"},
+		{Domain: "git.test", Policy: "two_factor", Subject: []string{"group:forgejo-user", "group:lldap_admin"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rules = %#v, want %#v", got, want)
+	}
+}
+
+func TestBuildAuthorizationPolicies(t *testing.T) {
+	a := &Assembler{}
+	plain := clientWithAC("plain", "plain.test", "two_factor", "group:g")
+	oc := clientWithAC("forgejo", "git.test", "two_factor", "group:g")
+	oc.Spec.ClientID = "forgejo"
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{
+		{Subjects: []string{"user:bot"}, Policy: "one_factor"},
+	}
+	got := a.buildAuthorizationPolicies([]securityv1alpha1.OIDCClient{plain, oc})
+	if len(got) != 1 {
+		t.Fatalf("only the client with rules gets a policy, got %v", got)
+	}
+	p := got["forgejo_per_subject"]
+	if p.DefaultPolicy != "two_factor" || len(p.Rules) != 1 || p.Rules[0].Policy != "one_factor" || p.Rules[0].Subject != "user:bot" {
+		t.Errorf("unexpected policy %#v", p)
+	}
+	if g := a.clientAuthorizationPolicy(&oc.Spec); g != "forgejo_per_subject" {
+		t.Errorf("client policy = %q", g)
+	}
+	if g := a.clientAuthorizationPolicy(&plain.Spec); g != "two_factor" {
+		t.Errorf("plain client policy = %q", g)
+	}
+	oc.Spec.AuthorizationPolicy = "one_factor"
+	if g := a.clientAuthorizationPolicy(&oc.Spec); g != "one_factor" {
+		t.Errorf("explicit policy must win, got %q", g)
+	}
+	if got := a.buildAuthorizationPolicies([]securityv1alpha1.OIDCClient{oc}); len(got) != 0 {
+		t.Errorf("explicit authorizationPolicy suppresses the generated one, got %v", got)
+	}
+}
+
+func TestValidateAccessControlSubjects_Rules(t *testing.T) {
+	a := &Assembler{}
+	oc := clientWithAC("x", "x.test", "two_factor")
+	oc.Spec.AccessControl.Rules = []securityv1alpha1.AccessControlSubjectRule{{Subjects: []string{"bot"}, Policy: "one_factor"}}
+	if err := a.ValidateAccessControlSubjects([]securityv1alpha1.OIDCClient{oc}); err == nil {
+		t.Error("a rule subject without a prefix must be refused")
+	}
+}

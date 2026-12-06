@@ -138,7 +138,11 @@ func (a *Assembler) ValidateAccessControlSubjects(clients []securityv1alpha1.OID
 			continue
 		}
 
-		for _, subject := range client.Spec.AccessControl.Subjects {
+		subjects := slices.Clone(client.Spec.AccessControl.Subjects)
+		for _, r := range client.Spec.AccessControl.Rules {
+			subjects = append(subjects, r.Subjects...)
+		}
+		for _, subject := range subjects {
 			if !strings.HasPrefix(subject, "group:") && !strings.HasPrefix(subject, "user:") {
 				return fmt.Errorf("OIDCClient %s/%s: invalid access control subject %q (must start with 'group:' or 'user:')",
 					client.Namespace, client.Name, subject)

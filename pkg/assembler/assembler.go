@@ -87,16 +87,29 @@ type AccessControlRule struct {
 	Subject any    `json:"subject,omitempty"`
 }
 
+// AuthorizationPolicyEntry is a custom OIDC authorization policy.
+type AuthorizationPolicyEntry struct {
+	DefaultPolicy string                    `json:"default_policy"`
+	Rules         []AuthorizationPolicyRule `json:"rules"`
+}
+
+// AuthorizationPolicyRule is one rule of a custom authorization policy.
+type AuthorizationPolicyRule struct {
+	Policy  string `json:"policy"`
+	Subject any    `json:"subject,omitempty"`
+}
+
 // AssemblyResult contains the result of OIDC configuration assembly
 type AssemblyResult struct {
-	Clients            []ClientEntry
-	SkippedClientIDs   []string
-	ClaimsPolicies     map[string]ClaimsPolicyEntry
-	Scopes             map[string]ScopeEntry
-	UserAttributes     map[string]UserAttributeEntry
-	AccessControlRules []AccessControlRule
-	JWKS               []map[string]any
-	ConfigYAML         string
+	Clients               []ClientEntry
+	SkippedClientIDs      []string
+	ClaimsPolicies        map[string]ClaimsPolicyEntry
+	Scopes                map[string]ScopeEntry
+	UserAttributes        map[string]UserAttributeEntry
+	AccessControlRules    []AccessControlRule
+	AuthorizationPolicies map[string]AuthorizationPolicyEntry
+	JWKS                  []map[string]any
+	ConfigYAML            string
 }
 
 // Default values for OIDC clients
@@ -122,12 +135,13 @@ func (a *Assembler) Assemble(
 	}
 
 	result := &AssemblyResult{
-		Clients:            make([]ClientEntry, 0, len(oidcClients)),
-		ClaimsPolicies:     a.buildClaimsPolicies(claimsPolicies),
-		Scopes:             a.buildScopes(claimsPolicies),
-		UserAttributes:     a.buildUserAttributes(userAttributes),
-		AccessControlRules: a.buildAccessControlRules(oidcClients),
-		JWKS:               a.buildJWKS(oidcSecrets),
+		Clients:               make([]ClientEntry, 0, len(oidcClients)),
+		ClaimsPolicies:        a.buildClaimsPolicies(claimsPolicies),
+		Scopes:                a.buildScopes(claimsPolicies),
+		UserAttributes:        a.buildUserAttributes(userAttributes),
+		AccessControlRules:    a.buildAccessControlRules(oidcClients),
+		AuthorizationPolicies: a.buildAuthorizationPolicies(oidcClients),
+		JWKS:                  a.buildJWKS(oidcSecrets),
 	}
 
 	// Build clients (sorted by ClientID for deterministic output)
@@ -204,25 +218,28 @@ func (a *Assembler) buildAccessControlRules(clients []securityv1alpha1.OIDCClien
 		}
 
 		ac := oc.Spec.AccessControl
-		rule := AccessControlRule{
-			Domain: ac.Domain,
-			Policy: cmp.Or(ac.Policy, "two_factor"),
+
+		// Per-subject rules first: Authelia takes the first match.
+		for _, r := range ac.Rules {
+			rules = append(rules, AccessControlRule{
+				Domain:  ac.Domain,
+				Policy:  r.Policy,
+				Subject: subjectValue(r.Subjects),
+			})
 		}
 
-		// Authelia 4.39+ uses a single `subject` key that accepts either a
-		// string (single) or a list (multiple). Render as scalar when there
-		// is only one subject so the YAML stays readable.
-		if len(ac.Subjects) == 1 {
-			rule.Subject = ac.Subjects[0]
-		} else if len(ac.Subjects) > 1 {
-			rule.Subject = ac.Subjects
-		}
-
-		rules = append(rules, rule)
+		// The client-wide rule is the fallback. With per-subject rules and no
+		// subjects it still renders (policy only), so unlisted users keep it.
+		rules = append(rules, AccessControlRule{
+			Domain:  ac.Domain,
+			Policy:  cmp.Or(ac.Policy, "two_factor"),
+			Subject: subjectValue(ac.Subjects),
+		})
 	}
 
 	// Sort: specific domains before wildcards, then alphabetically
-	slices.SortFunc(rules, func(a, b AccessControlRule) int {
+	// Stable: rules of one domain keep their authored order (first match wins).
+	slices.SortStableFunc(rules, func(a, b AccessControlRule) int {
 		aWild := strings.HasPrefix(a.Domain, "*")
 		bWild := strings.HasPrefix(b.Domain, "*")
 		if aWild != bWild {
@@ -235,6 +252,58 @@ func (a *Assembler) buildAccessControlRules(clients []securityv1alpha1.OIDCClien
 	})
 
 	return rules
+}
+
+// subjectValue renders Authelia 4.39+'s single `subject` key: a scalar for one
+// subject so the YAML stays readable, a list for several, nothing for none.
+func subjectValue(subjects []string) any {
+	switch len(subjects) {
+	case 0:
+		return nil
+	case 1:
+		return subjects[0]
+	default:
+		return subjects
+	}
+}
+
+// buildAuthorizationPolicies renders a custom OIDC authorization policy for
+// every client whose accessControl carries per-subject rules. The client's
+// authorization_policy decides the sign-in factor, not access_control, so
+// without it a one_factor rule would never reach the OIDC flow.
+func (a *Assembler) buildAuthorizationPolicies(clients []securityv1alpha1.OIDCClient) map[string]AuthorizationPolicyEntry {
+	result := map[string]AuthorizationPolicyEntry{}
+	for _, oc := range clients {
+		ac := oc.Spec.AccessControl
+		if ac == nil || len(ac.Rules) == 0 || oc.Spec.AuthorizationPolicy != "" {
+			continue
+		}
+		entry := AuthorizationPolicyEntry{DefaultPolicy: authorizationDefault(ac.Policy)}
+		for _, r := range ac.Rules {
+			entry.Rules = append(entry.Rules, AuthorizationPolicyRule{
+				Policy:  r.Policy,
+				Subject: subjectValue(r.Subjects),
+			})
+		}
+		result[AuthorizationPolicyName(oc.Spec.ClientID)] = entry
+	}
+	return result
+}
+
+// AuthorizationPolicyName is the custom policy generated for a client.
+func AuthorizationPolicyName(clientID string) string {
+	return normalizeToSnakeCase(clientID) + "_per_subject"
+}
+
+// authorizationDefault maps an access_control policy to one an OIDC policy
+// accepts (only one_factor, two_factor and deny exist there).
+func authorizationDefault(p string) string {
+	switch p {
+	case "one_factor", "deny":
+		return p
+	default:
+		return "two_factor"
+	}
 }
 
 // buildClaimsPolicies transforms ClaimsPolicy CRDs to config entries
@@ -360,7 +429,7 @@ func (a *Assembler) buildClientEntry(oc *securityv1alpha1.OIDCClient, clientSecr
 		ClientID:                  spec.ClientID,
 		ClientName:                cmp.Or(spec.ClientName, spec.ClientID),
 		Public:                    spec.Public,
-		AuthorizationPolicy:       cmp.Or(spec.AuthorizationPolicy, "two_factor"),
+		AuthorizationPolicy:       a.clientAuthorizationPolicy(spec),
 		RedirectURIs:              spec.RedirectURIs,
 		Scopes:                    scopes,
 		ResponseTypes:             orSlice(spec.ResponseTypes, defaultResponseTypes),
@@ -398,6 +467,9 @@ func (a *Assembler) buildConfigYAML(result *AssemblyResult) (string, error) {
 	// Only add non-empty maps
 	if len(result.ClaimsPolicies) > 0 {
 		oidcConfig["claims_policies"] = result.ClaimsPolicies
+	}
+	if len(result.AuthorizationPolicies) > 0 {
+		oidcConfig["authorization_policies"] = result.AuthorizationPolicies
 	}
 	if len(result.Scopes) > 0 {
 		oidcConfig["scopes"] = result.Scopes
@@ -483,4 +555,16 @@ func orSlice[T any](slices ...[]T) []T {
 		}
 	}
 	return nil
+}
+
+// clientAuthorizationPolicy picks the client's OIDC policy: the explicit one,
+// else the generated per-subject one, else two_factor.
+func (a *Assembler) clientAuthorizationPolicy(spec *securityv1alpha1.OIDCClientSpec) string {
+	if spec.AuthorizationPolicy != "" {
+		return spec.AuthorizationPolicy
+	}
+	if spec.AccessControl != nil && len(spec.AccessControl.Rules) > 0 {
+		return AuthorizationPolicyName(spec.ClientID)
+	}
+	return "two_factor"
 }
