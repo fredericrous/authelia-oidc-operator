@@ -55,7 +55,6 @@ jobs:
           make envtest
 
       - name: Run tests
-        if: ${{ !contains(fromJSON(steps.attest.outputs.gates), 'pre-push-go-test') }}
         env:
           KUBEBUILDER_ASSETS: "${{ github.workspace }}/bin/k8s/1.29.0-linux-amd64"
         run: |
