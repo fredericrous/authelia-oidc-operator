@@ -96,21 +96,33 @@ ticket (reported as a leftover).
    does the old bare Update of the stale copy → expected: 409 Conflict; then
    the new re-read and retry form, with another distinct status write
    between its Get and its Update on the first attempt only → expected:
-   succeeds on the second attempt.
+   succeeds on the second attempt. → actual: 409 "Operation cannot be
+   fulfilled ... the object has been modified"; the retry form succeeded
+   with attempts = 2.
 2. input: the compiled controllers suite (`go test -c -race`, run with
    `-test.count=1`, so no cached result) with `KUBEBUILDER_ASSETS` from
    `make envtest-assets`, 20 times, with 16 CPU burners on a 12-core host,
    first on the old suite, then on the new one, each time with the new suite
    looping beside it (it binds no port) → expected: the old failure count is
    recorded with each failure's reason (timeout, `:8080`, 409); the new suite passes 20 of 20 (`pass=20 fail=0`, and
-   the loop exits 0: it ends with `[ "$fail" -eq 0 ]`).
+   the loop exits 0: it ends with `[ "$fail" -eq 0 ]`). → actual: old 0 of
+   20 (every failure a 10 s timeout, 1 to 3 specs a run, "Should reconcile
+   on updates" in all 20; no `:8080` or 409 failure); new 20 of 20, loop
+   exit 0; companion 35 of 35. Load average 33 to 68.
 3. input: two new suites started at the same time → expected: both pass
-   (the old suite fails one of them on `:8080`).
-4. input: `make test` in the worktree → expected: exit 0.
+   (the old suite fails one of them on `:8080`). → actual: old, one exit 1
+   with `address already in use`; new, both exit 0.
+4. input: `make test` in the worktree → expected: exit 0. → actual: exit 0;
+   the controllers package ran (coverage 78.9%, 18.8 s).
 5. input: the new spec with the Update unchanged, but the ConfigMap
    assertion looking for a URI that is never appended (not committed) →
    expected: the earlier steps pass and the ConfigMap wait fails after
-   60 s.
+   60 s. → actual: `Timed out after 60.001s ... to contain substring
+   ...-never-appended`, at the ConfigMap step.
+6. input: 5 verbose runs of the new suite under 16 burners and `-race`
+   (`tests.holds-under-load`) → expected: the slowest wait is under half of
+   60 s. → actual: 5 of 5 pass; slowest wait 16.6 s ("Waiting for Ready
+   status").
 
 ## Code review
 
