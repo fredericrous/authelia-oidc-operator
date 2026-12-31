@@ -1,19 +1,19 @@
 ---
-status: active
+status: done
 branch: prog/follow-ups/f444-authelia-oidc-operator-should-reconcile-flake
 ticket: decisions:follow-ups/f444-authelia-oidc-operator-should-reconcile-flake
 repos: [authelia-oidc-operator]
 phases: [1]
 plan-id: p-01MB5EYW12MTVY89DRFG27VWJY
 ---
-# "Should reconcile on updates" no longer races the controller's status write
+# "Should reconcile on updates" no longer flakes under load
 
 ## Review panel
 
-📍 authelia-oidc-operator · 669 words · next: land the plan, then the spec change. Panel: backend.
-👉 **Decide:** none — approve if a stale-copy Update is the flake (probe shows the 409).
-**Changed by review:** baseline and uncached `-race` load runs; a negative check on the ConfigMap wait; Cause no longer names a requeue.
-**Verdicts:** 1 approve; 0 carried; round 1: backend, lang:go, platform, tui, unix approve-with-changes; 1 remove accepted (backend#4); words 447 → 669 (×1.50, past ×1.25: decided-by: agent (ADR-0080), the additions are verification fixes); codex: not run.
+📍 authelia-oidc-operator · 806 words · next: land the plan, then the test-suite change. Panel: backend, lang:go.
+👉 **Decide:** none — approve if fixing all three causes (short wait, `:8080` collision, stale-copy Update) is right; which one hit f278 is unknown.
+**Changed by review:** baseline and uncached `-race` load runs with a companion suite; a negative check on the ConfigMap wait; three causes named.
+**Verdicts:** delta after implementation: 2 approve-with-changes, all applied; round 1: backend, lang:go, platform, tui, unix approve-with-changes; round 2: backend approve; 1 remove accepted (backend#4); words 447 → 806 (×1.80: two causes found in implementation; decided-by: agent (ADR-0080)); codex: not run.
 
 ## Picture
 
@@ -24,57 +24,70 @@ plan-id: p-01MB5EYW12MTVY89DRFG27VWJY
         then wait for the URI in authelia-config (the reconcile)
 ```
 
-The spec's stale copy loses to a status write that lands between its read
-and its write; the fix re-reads on conflict, then checks the reconcile.
+The drawing shows one of three causes: the spec's stale copy loses to a
+status write. The other two are a 10 s wait shorter than a loaded reconcile
+(now 60 s) and two suites colliding on `:8080` (listener now off).
 
 ## Goal
 
 The Ginkgo spec "Should reconcile on updates" (OIDCClient Controller
 Integration) passes on repeated `make test` runs under load, and its fix
-names the cause.
+names the causes found.
 
 ## Cause
 
-The spec reads the client once it is Ready, appends a redirect URI to that
-copy and calls a bare `k8sClient.Update`. The controller writes the same
-object's status (`Ready`, `LastSyncedAt`) on every reconcile, and a second
-reconcile of the client can land between the spec's Get and its Update.
-The likely trigger is the Secret watch: it enqueues the clients that
-reference a Secret, and the spec creates the Secret just before the client,
-so a late-handled Secret event reconciles the client a second time. The
-controller's own requeues come 30 s after a failure, past the wait. No
-failing run's log was kept, so the trigger is inferred from the code, and
-the 409 itself is shown by the probe (Verification 1). When that write
-falls in a later second than the first, the resourceVersion moves and the stale Update fails with 409 "the object has
-been modified". Under load the window between the Get and the Update, and
-the chance of a second reconcile, both grow. It is a race in the spec, not
-in the controller: the controller already re-reads and retries its own
-status write (`updateClientStatus`, `retry.RetryOnConflict`).
+Implementation found three ways for this spec to fail under load. None is a
+race in the controller.
 
-The 10 s wait is not the cause: under load average 54 the first reconcile
-took about 1.3 s.
+1. The wait is too short (the main cause). Each reconcile hashes every
+   client secret with PBKDF2-SHA512 at 310,000 iterations
+   (`pkg/assembler/assembler.go`, `hashSecretPBKDF2`), one after another.
+   The specs share one control plane, so by the last spec, "Should
+   reconcile on updates", three clients carry secrets and its reconcile is
+   the slowest. Under 16 CPU burners, `-race` and a second suite, one
+   reconcile took about 10 s, the spec's 10 s wait (log of an old-spec run,
+   Verification 2).
+2. The suite's manager binds the metrics server on `:8080`. Two suites on
+   one host (a parallel `make test`, another worktree) collide: the second
+   manager fails to start (`listen tcp :8080: bind: address already in
+   use`), and the failure lands on whichever spec is running.
+3. The spec updates a stale copy. It reads the client once it is Ready and
+   calls a bare `k8sClient.Update` on that copy. The controller writes the
+   same object's status (`Ready`, `LastSyncedAt`) on every reconcile. A
+   second reconcile (likely a late-handled event from the Secret watch,
+   since the spec creates the Secret just before the client) whose write
+   falls in a later second moves the resourceVersion, and the Update fails
+   with 409 "the object has been modified". The probe (Verification 1)
+   shows the 409. The controller already retries its own status write.
 
-
+No log of the f278 failure was kept, so which of the three it was is not
+known; the fix removes all three.
 
 ## Phases
 
-### Phase 1: the spec
+### Phase 1: the suite
 
-1. `controllers/oidcclient_controller_test.go`: the update re-reads the
-   client and retries on conflict (`retry.RetryOnConflict`), as the
-   controller does.
-2. Same spec: after the spec change is read back, assert that the
-   controller reconciled it, by waiting for the new redirect URI in the
+1. `controllers/oidcclient_controller_test.go`: the shared wait is 60 s
+   instead of 10 s, with a comment that names the PBKDF2 cost. A passing
+   wait returns as soon as its condition holds, so this costs nothing
+   when the suite passes; 60 s is also past the controller's 30 s requeue
+   after a failed write.
+2. `controllers/suite_test.go`: the manager starts with no metrics
+   listener (`metricsserver.Options{BindAddress: "0"}`).
+3. Same spec file: the update re-reads the client and retries on conflict
+   (`retry.RetryOnConflict`), as the controller does.
+4. Same spec: after the update is read back, assert that the controller
+   reconciled it, by waiting for the new redirect URI in the
    `authelia-config` ConfigMap. The spec's name claims a reconcile; it
-   checked only the API server's echo before. That one wait gets 40 s, past
-   the controller's 30 s requeue after a failed ConfigMap write, and uses
+   checked only the API server's echo before. The wait uses
    `Eventually(func(g Gomega) {...})` with the `Get` error asserted, so a
    failure names it instead of showing an empty string.
 
 ## Non-goals
 
-No change to the controller, the shared timeouts, the Makefile or the
-workflows.
+No change to the controller, the Makefile or the workflows. The PBKDF2
+cost on every reconcile is a controller performance question, outside this
+ticket (reported as a leftover).
 
 ## Verification
 
@@ -87,19 +100,21 @@ workflows.
 2. input: the compiled controllers suite (`go test -c -race`, run with
    `-test.count=1`, so no cached result) with `KUBEBUILDER_ASSETS` from
    `make envtest-assets`, 20 times, with 16 CPU burners on a 12-core host,
-   first on the old spec, then on the new one → expected: the old failure
-   count is recorded (a first run without `-race` failed 0 of 20 at load
-   average 54 to 158; when the load does not reproduce the flake,
-   Verification 1 carries the proof); the new spec passes 20 of 20 (`pass=20 fail=0`, and the loop
-   exits 0: it ends with `[ "$fail" -eq 0 ]`).
-3. input: `make test` in the worktree → expected: exit 0.
-4. input: the new spec with the Update unchanged, but the ConfigMap assertion
-   looking for a URI that is never appended (not committed) → expected: the
-   earlier steps pass and the ConfigMap wait fails after 40 s.
+   first on the old suite, then on the new one, each time with the new suite
+   looping beside it (it binds no port) → expected: the old failure count is
+   recorded with each failure's reason (timeout, `:8080`, 409); the new suite passes 20 of 20 (`pass=20 fail=0`, and
+   the loop exits 0: it ends with `[ "$fail" -eq 0 ]`).
+3. input: two new suites started at the same time → expected: both pass
+   (the old suite fails one of them on `:8080`).
+4. input: `make test` in the worktree → expected: exit 0.
+5. input: the new spec with the Update unchanged, but the ConfigMap
+   assertion looking for a URI that is never appended (not committed) →
+   expected: the earlier steps pass and the ConfigMap wait fails after
+   60 s.
 
 ## Code review
 
-- authelia-oidc-operator: lang:go (backend, unix and tui left out: one test file, no product or command-line change)
+- authelia-oidc-operator: lang:go (backend, unix and tui left out: two test files, no product or command-line change)
 
 ## Full reviews (reference)
 
@@ -110,6 +125,8 @@ workflows.
 - Round 1, plan-review-unix (sonnet): approve-with-changes, 13k, 14 s. 1 low: the loop exits 0 on failures. Accepted.
 - Round 2, plan-review-backend (sonnet): approve-with-changes, 18k, 14 s. 1 high: Verification 4 failed at the wrong step. Accepted.
 - Re-run, plan-review-backend (sonnet): approve, 19k, 5 s, on the final body.
+- Delta after implementation (two more causes found), plan-review-backend (sonnet): approve-with-changes, 33k, 18 s. 1 medium: Verification 2 lacks the second suite; 2 medium: title, Picture and summary named one cause. Both accepted.
+- Delta, plan-review-language go (sonnet): approve-with-changes, 41k, 23 s. 1 medium: companion suite and failure reasons; 2 low: title and Goal. Both accepted, merged with backend's.
 - codex: not run (a ticket session in a drive).
 
-<!-- panel: repos=authelia-oidc-operator adds= reviewers=backend,lang:go,platform,tui,unix body-sha=d5c1a63b3884 -->
+<!-- panel: repos=authelia-oidc-operator adds= reviewers=backend,lang:go,platform,tui,unix body-sha=dc6b37a4899c -->
